@@ -1,4 +1,5 @@
-"""LGS sodium beacon: sodium profile and spot-elongation kernels.
+"""LGS sodium beacon: sodium profile, spot-elongation kernels and their
+convolution with the Shack-Hartmann spots.
 
 AI use disclaimer: written with Claude Opus 5.5 (claude-opus-5-5, Anthropic)
 at the request of the project owner; design in docs/design/design_notes.md,
@@ -16,16 +17,30 @@ COMPASS ``shesha/init/lgs_init.py`` (elongation kernels)
 Pfrommer & Hickson 2014, A&A 565, A102 (sodium centroid statistics)
 """
 import math
+from dataclasses import dataclass
 
 from prysm.conf import config
-from prysm.fttools import fftrange
-from prysm.mathops import np
+from prysm.fttools import crop_center, fftrange, pad2d
+from prysm.mathops import fft, np
 
-from keck_prysm.atmosphere import ARCSEC
+from keck_prysm.config import LGSConfig
+from keck_prysm.utils import ARCSEC, Array
 
 # W. M. Keck Observatory, Maunakea summit, m above sea level
 KECK_ALTITUDE = 4145.0
 
+
+# ---------------------------------------------------------------- record
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ElongationKernels:        # used with PropMDFT
+    kernel_ft: Array            # (n_sub, 2N, N + 1) complex64, rfft2 of the
+                                # zero-padded kernels, centered on the
+                                # origin, N = p*oversample; a leading n_src
+                                # axis if launch points differ
+
+
+# ---------------------------------------------------------------- sodium profile
 
 def sodium_profile(centroids=(90e3,), fwhms=(10e3,), weights=(1.0,),
                    altitudes=None, n=201):
@@ -165,3 +180,62 @@ def elongation_kernels(sub_x, sub_y, altitudes, densities, n, dtheta,
     k = np.swapaxes(gy, -1, -2) @ gx
     k /= k.sum(axis=(-2, -1), keepdims=True)
     return k[0] if single else k
+
+
+# ---------------------------------------------------------------- elongation
+
+def elongate(spots, beacon):
+    """Convolve each subaperture's spot with its LGS elongation kernel.
+
+    Each spot is zero-padded to twice its width, centered (prysm pad2d), and
+    the kernel is centered on the origin, so the FFT convolution does not
+    wrap; the center is cropped back out (prysm crop_center).
+    """
+    *lead, n, _ = spots.shape
+    padded = pad2d(spots, out_shape=(*lead, 2 * n, 2 * n))
+    blurred = fft.irfft2(fft.rfft2(padded) * beacon.kernel_ft,
+                         s=padded.shape[-2:])
+    return crop_center(blurred, (*lead, n, n))
+
+
+def build_beacon(scfg, cfg, rows, s, m, dx, n_focal, dtheta):
+    """Elongation kernels for LGS sources; None for NGS.
+
+    Kernels are evaluated on the n_focal window at dtheta arcsec per sample,
+    zero-padded to 2 n_focal so the convolution does not wrap, and stored as
+    rfft2 with their center moved to the origin (elongate pads each
+    spot to the same size).
+    """
+    sources = tuple(cfg.sources.values())[rows]
+    if not all(isinstance(g, LGSConfig) for g in sources):
+        return None
+    first = sources[0]
+    for g in sources[1:]:
+        if (g.spot_fwhm, g.sodium_centroids, g.sodium_fwhms,
+                g.sodium_weights) != (first.spot_fwhm, first.sodium_centroids,
+                                      first.sodium_fwhms, first.sodium_weights):
+            raise ValueError(f'{scfg.name}: its LGS need the same spot and '
+                             f'sodium profile')
+
+    # subaperture centers in the pupil, mm
+    centers = (fftrange(s * m, dtype=config.precision) * dx
+               ).reshape(s, m).mean(axis=1)
+    sub_y, sub_x = np.meshgrid(centers, centers, indexing='ij')
+    launches = {g.launch for g in sources}
+    launch = (launches.pop() if len(launches) == 1
+              else [g.launch for g in sources])
+
+    altitudes, densities = sodium_profile(first.sodium_centroids,
+                                          first.sodium_fwhms,
+                                          first.sodium_weights)
+    kernels = elongation_kernels(sub_x.ravel(), sub_y.ravel(), altitudes,
+                                 densities, n_focal, dtheta, first.spot_fwhm,
+                                 launch=launch, zenith=cfg.zenith)
+
+    n_pad, lo = 2 * n_focal, n_focal // 2
+    padded = np.zeros((*kernels.shape[:-2], n_pad, n_pad),
+                      dtype=config.precision)
+    padded[..., lo:lo + n_focal, lo:lo + n_focal] = kernels
+    kernel_ft = fft.rfft2(fft.ifftshift(padded, axes=(-2, -1)))
+    return ElongationKernels(
+        kernel_ft=kernel_ft.astype(config.precision_complex))

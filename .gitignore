@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+#
+/docs
+
 # 
 *.png
 *.mp4

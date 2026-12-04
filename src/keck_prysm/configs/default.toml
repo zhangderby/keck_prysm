@@ -1,0 +1,232 @@
+# Default configuration: Keck I with one LGS.  The LGS wavefront sensor drives
+# the DM, and the NGS tracker drives the DTT (design_notes.md, section 1.1).
+#
+# AI use disclaimer: filled in with Claude Opus 5.5 (claude-opus-5-5, Anthropic)
+# at the request of the project owner; values are from dev.ipynb unless noted.
+#
+# Each [sources.<name>] and [sensors.<name>] table is one source or sensor:
+# the key is its name, and kind selects its record and code
+# (docs/design/design_notes.md, section 1.4).  Read with config.load_config.
+
+samples = 1280                  # pupil-grid samples across.  The grid spans
+                                # the wavefront sensor's lenslet array:
+                                # subaps x lenslet_pitch / pupil_diameter (WFS)
+                                # x pupil_diameter (telescope) = 11.26 m, so 64
+                                # per lenslet; the pupil is centred, ~1245 across
+loop_rate = 1500.0              # Hz
+zenith = 0.0                    # deg, zenith angle of the pointing
+
+
+# ---------------------------------------------------------------- telescope
+
+[telescope]
+style = "keck"
+pupil_diameter = 10949.0        # mm, M1 maximum diameter (KAON 1303, Table 6
+                                # and Fig. 2).  keck_primary draws the segments
+                                # at physical size (1.8 m, 3 mm gaps), which
+                                # matches this to ~0.2%; this value scales the
+                                # grid and the tracker focal length
+rotation = 0                    # deg
+segment_piston = 120.0          # nm RMS OPD over the pupil: one uniform random
+                                # piston per segment, mean removed, scaled to
+                                # this; added to the telescope OPD
+segment_seed = 68
+
+# Telescope OPD (opd.von_karman_psd_2d, opd.psd_to_opd), with piston, tip and
+# tilt then removed over the pupil.  norm sets the amplitude, not the RMS.  All
+# norm values here predate the sqrt(psd) fix in psd_to_opd (2026-12-01).
+# Same format as the sensors' [.ncpa] tables; noll and coefs are optional.
+[telescope.opd]
+norm = 8.9
+index = 2.6
+outer_scale = 1.0               # m
+inner_scale = 10.0              # cycles/m, high-frequency cutoff
+surf_rough = 1e-6
+seed = 67
+
+
+
+# ---------------------------------------------------------------- atmosphere
+# Maunakea Ridge median conditions, KAON 1303 (from KAON 503): r0 and L0 from
+# Table 1, layer heights and Cn2 fractions from Table 2 (heights taken as
+# above the telescope).  KAON 1303 gives only a turbulence-weighted wind speed
+# (9.5 m/s, Table 3), so every layer uses it, with directions spread evenly to
+# decorrelate the layers.  Winds are PROVISIONAL.
+[atmosphere]
+provider = "infinite"           # "infinite" (extruded) or "fft" (periodic)
+r0 = 0.16                       # m at 0.5 um, total at zenith
+r0_wvl = 0.5                    # um
+L0 = 50.0                       # m
+heights = [0.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]   # m
+fractions = [0.517, 0.119, 0.063, 0.061, 0.105, 0.081, 0.054]
+wind_speed = [9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5]                   # m/s
+wind_direction = [0.0, 51.4, 102.9, 154.3, 205.7, 257.1, 308.6]    # deg
+seed = 1
+block = 2                       # lines per extrusion; best on the idle
+                                # RTX 5090, fine on the CPU (see
+                                # atmosphere.infinite_layers, design 4.5)
+
+
+# ---------------------------------------------------------------- correctors
+# Keck I Xinetics DM, pupil conjugate.  Fried geometry: 21 x 21 actuators on
+# the 20 x 20 lenslet corners (KAON 1303, Fig. 22), so they span the pupil
+# grid with the lenslet pitch (0.563 m; KAON 1303 uses 0.5625 m).  Gaussian
+# influence function with FWHM 1.2 pitches (KAON 1303 sect. 4.2.12, from KAON
+# 1151), coupling 0.146 to the next actuator.  Commands are nm of reflected
+# OPD at each actuator.
+[dm]
+actuators = 21
+ifn_fwhm = 1.2                  # actuator pitches
+
+# Downlink tip-tilt mirror (fast steering mirror); commands are image motion
+# on sky in arcsec.  No settings yet: the table switches it on.
+[dtt]
+
+
+# ---------------------------------------------------------------- sources
+
+# Photon flux density = reference_flux * 10**(-0.4 * (magnitude -
+# reference_magnitude)) photons/s/m^2/um at the telescope, held constant over
+# each sensor's band.  The reference is Vega in I band (KAON 764, Table 8:
+# 2556 Jy at 776.5 nm; 1 Jy = 1.51e7 photons/s/m^2 per unit dlambda/lambda).
+# Atmosphere, throughput and sky background are ignored for now.
+[sources.ngs]
+kind = "ngs"                    # at infinity
+magnitude = 10.5                # Vega I magnitude, used for every wavelength
+                                # (no color term); does not update
+                                # readout_rate
+reference_magnitude = 0.0
+reference_flux = 4.97e10        # photons/s/m^2/um at reference_magnitude
+direction = [0.0, 0.0]          # arcsec, (x, y) on sky
+
+# Launched from behind the secondary.  Its height is the sodium centroid,
+# computed from the profile (lgs.sodium_centroid_height).
+#
+# Return flux is an equivalent R magnitude, calibrated as R = 7.5 <-> 12.1e6
+# photons/s/m^2 at the telescope (KAON 1303, sect. 4.2.9; Keck II TOPTICA,
+# elevation >= 75 deg): flux = reference_flux * 10**(-0.4 * (magnitude -
+# reference_magnitude)), 7.6e6 photons/s/m^2 at magnitude 8.
+[sources.lgs]
+kind = "lgs"
+direction = [0.0, 0.0]          # arcsec, (x, y) on sky
+launch = [0.0, 0.0]             # mm, (x, y) in the pupil
+magnitude = 8.0                 # equivalent R magnitude of the return
+reference_magnitude = 7.5       # equivalent R magnitude ...
+reference_flux = 12.1e6         # ... that gives this, photons/s/m^2
+spot_fwhm = 0.92                # arcsec, uplink spot at the sodium layer:
+                                # quadrature sum of laser beam quality 0.45,
+                                # focus on the sodium layer 0.40, launch
+                                # telescope diffraction 0.30 (KAON 1303,
+                                # Table 21) and uplink seeing 0.63 (median,
+                                # KAON 1303 Table 1).  PROVISIONAL
+# Sodium profile as a sum of Gaussians (lgs.sodium_profile); default from
+# design_notes.md, section 2.3, matching KAON 1303 Table 4 (mean altitude
+# 90 km above sea level, mean thickness 10 km)
+sodium_centroids = [90e3]       # m above sea level
+sodium_fwhms = [10e3]           # m
+sodium_weights = [1.0]
+
+
+# ---------------------------------------------------------------- tracker
+# Tip-tilt sensor; drives the DTT
+
+[sensors.tracker]
+kind = "tracker"
+sources = ["ngs"]
+efl = 15876.05                  # mm, pupil-referred; F/1.45 x 10949 mm
+oversample = 25                 # focal samples per pixel, before binning;
+                                # below Nyquist at 0.4 um (needs >= 45), but
+                                # with 4 + 9 wavelengths: 0.11 mas worst
+                                # centroid change vs 13 + 37 wavelengths and
+                                # oversample 65, 2.27 ms per exposure (17:
+                                # 0.33 mas, 1.64 ms; bench_tracker_options.py)
+readout_rate = 1000.0           # Hz; strap_frrt(10.5)
+light_fraction = 1.0            # ignored for now; the real split is 90/10
+                                # with the LBWFS (not modeled)
+optics_throughput = 1.0         # ignored for now
+
+# Two sub-bands: the notch filter sends 0.565-0.615 um (sodium) to the
+# wavefront sensor.  The red edge is the end of the Aries QE data (1.0965 um;
+# the tracker band itself reaches 1.1 um).  Samples keep about the former
+# 0.06 um spacing (0.055 and 0.060 um): 0.05 mas worst centroid change and
+# -1.1% flux vs 13 + 37 wavelengths (benchmarks/bench_tracker_options.py)
+[sensors.tracker.spectrum]
+low = [0.400, 0.615]            # um, one entry per sub-band
+high = [0.565, 1.0965]          # um
+samples = [4, 9]
+
+[sensors.tracker.detector]      # Aries 6504P
+samples = 16                    # pixels across
+dx = 13.0                       # um
+read_noise = 0.875              # e- RMS
+dark_current = 0.050            # e-/pix/s
+excess_noise = 1.0              # no electron multiplication
+qe_file = "qe_aries_6504_pro.csv"  # in data/
+
+# Non-common-path OPD: PSD as in [telescope.opd], plus Zernike modes, with
+# piston, tip and tilt then removed over the pupil
+[sensors.tracker.ncpa]
+norm = 6.0
+index = 2.6
+outer_scale = 1.0               # m
+inner_scale = 10.0              # cycles/m, high-frequency cutoff
+surf_rough = 1e-6
+seed = 727
+noll = [4, 5, 6]                # defocus and both astigmatisms
+coefs = [50.0, 50.0, 50.0]      # nm RMS over the full circle, one per mode
+
+
+# ---------------------------------------------------------------- wavefront sensor
+# Keck I LGS wavefront sensor (high-order WFS); drives the DM.  KAON 1304
+# (Wizinowich 2020), section 6: lenslet array LA3, 0.48x reducer, OCAM2K.  Only
+# one of the four KAPA pupils is used.  MDFT with the field stop (design 3.3).
+#
+# Throughput is ignored for now (project owner, 2026-12-01): light_fraction
+# and optics_throughput are 1.0, and only detector QE is applied.  KAON 1303
+# Table 7 gives 0.36 for the 589 nm WFS path, excluding QE, if needed later.
+
+[sensors.howfs]
+kind = "shack_hartmann"
+sources = ["lgs"]
+subaps = 20                     # lenslets across the pupil grid
+lenslet_pitch = 0.2             # mm
+lenslet_efl = 2.4               # mm, LA3 (+/- 0.1 mm, at 633 nm)
+reducer_magnification = 0.48    # effective focal length 1.152 mm
+pupil_diameter = 3.89           # mm on the lenslets (Zemax), so 0.563 m
+                                # of telescope pupil per lenslet
+field_stop = 6.0                # arcsec; 4.36 mm at 0.727 mm/arcsec
+oversample = 16                 # samples per pixel; Nyquist at 589 nm
+                                # needs >= 15 (1.527 arcsec pixels)
+min_illumination = 0.5          # placeholder until the Keck I value is found;
+                                # keeps 236 of 272 lit subapertures
+readout_rate = 1500.0           # Hz, once per loop step
+light_fraction = 1.0            # ignored for now
+optics_throughput = 1.0         # ignored for now
+
+[sensors.howfs.spectrum]
+low = [0.589]                   # um, sodium D2 line
+high = [0.589]                  # um
+samples = [1]
+
+[sensors.howfs.detector]  # OCAM2K, 240 x 240 pixels
+samples = 80                    # pixels across one pupil: 20 x 4
+dx = 24.0                       # um; 4 pixels = 96 um per lenslet
+read_noise = 0.36               # e- RMS, unbinned mode 1, EM gain 600
+                                # (KAON 1337, measured at Keck)
+dark_current = 1.579            # e-/pix/s, same test; clock-induced charge
+                                # (~0.005 e-/pix/frame) is not modeled
+excess_noise = 2.0              # EMCCD at high gain (KAON 1303, eq. 29;
+                                # Robbins & Hadwen 2003)
+qe_file = "qe_ocam2k.csv"       # in data/; read from the OCAM2 spec sheet
+                                # QE plot (deep depletion), about +/-3%
+
+# Same PSD settings as the tracker (the former LBWFS values from dev.ipynb), so
+# both get the same PSD map; no Zernike modes here (the tracker keeps its
+# defocus and astigmatism)
+[sensors.howfs.ncpa]
+norm = 6.0
+index = 2.6
+outer_scale = 1.0               # m
+inner_scale = 10.0              # cycles/m, high-frequency cutoff
+surf_rough = 1e-6
+seed = 67

@@ -2,7 +2,8 @@
 
 AI use disclaimer: written with Claude Opus 5.5 (claude-opus-5-5, Anthropic)
 at the request of the project owner; design in docs/design/design_notes.md,
-section 4.  The sodium beacon is in lgs.py.
+section 4.  The sodium beacon is in lgs.py.  build_atmosphere (end of
+this module) builds the Atmosphere record from the config.
 
 Units follow prysm: pupil and layer coordinates in mm, OPD in nm, wavelength
 in um.  Altitudes and heights are in m, wind speed in m/s, angles on sky in
@@ -38,10 +39,12 @@ from dataclasses import dataclass
 from scipy import special
 
 from prysm.conf import config
-from prysm.fttools import fftfreq, fftrange
+from prysm.fttools import fftfreq, fftrange, next_fast_len
 from prysm.mathops import np, fft
 
-ARCSEC = math.pi / 180 / 3600  # rad per arcsec
+from keck_prysm.config import LGSConfig
+from keck_prysm.lgs import sodium_centroid_height, sodium_profile
+from keck_prysm.utils import ARCSEC, grid_spacing
 
 # von Karman phase PSD, Phi(f) = _VK_PSD r0^(-5/3) (f^2 + 1/L0^2)^(-11/6), and
 # phase variance, _VK_VAR (L0/r0)^(5/3); f in cycles/m, phase in rad
@@ -50,6 +53,14 @@ _VK_PSD = _VK_K * math.gamma(11 / 6) ** 2 / (2 * math.pi ** (11 / 3))  # 0.0229
 _VK_VAR = (_VK_K * math.gamma(11 / 6) * math.gamma(5 / 6)
            / (2 * math.pi ** (8 / 3)))  # 0.0863
 
+# footprint tolerance, screen px: line-of-sight coordinates may pass the
+# usable edge by this much from rounding (float32 coordinates near 1280 px
+# carry about 1e-4 px).  The sampler reads floor(c) and floor(c) + 1, so a
+# coordinate up to n - 1 (exclusive) is still read correctly.
+COVERAGE_TOL = 1e-3
+
+
+# ---------------------------------------------------------------- records
 
 @dataclass(frozen=True, slots=True)
 class Extrusion:
@@ -88,20 +99,15 @@ class LineOfSight:
     y: object  # (n_src, n_layer, ny)
 
 
-@dataclass(frozen=True, slots=True)
-class SampleBuffers:
-    """Preallocated work buffers for sample_atmosphere."""
-    offsets: object  # (n_layer, 2) float64, wind shift, screen px
-    floor_x: object  # (n_src, n_layer, nx)
-    floor_y: object  # (n_src, n_layer, ny)
-    ix: object       # (2, n_src, n_layer, nx), lower and upper neighbour
-    iy: object       # (2, n_src, n_layer, ny)
-    wx: object       # (2, n_src, n_layer, nx), their weights
-    wy: object       # (2, n_src, n_layer, ny)
-    base: object     # (n_layer, 1), first flat index of each layer
-    idx: object      # (2, 2, n_src, n_layer, ny, nx), flat corner indices
-    vals: object     # (2, 2, n_src, n_layer, ny, nx), weighted corners
-    opd: object      # (n_src, ny, nx), nm
+@dataclass(frozen=True, slots=True, eq=False)
+class Atmosphere:
+    """Everything sample_atmosphere needs; built once at setup.
+
+    The extrusion window and random generator change every step, so they
+    belong to the state, not here.
+    """
+    layers: Layers              # screens and wind
+    los: LineOfSight            # static line-of-sight coordinates
 
 
 # ---------------------------------------------------------------- screens
@@ -341,7 +347,7 @@ def assemat_operators(n, dx, L0, n_stencil=2, block=1, r0_wvl=0.5):
 
 def infinite_layers(n, dx, r0, L0, fractions, heights, wind_speed,
                     wind_direction, zenith=0.0, r0_wvl=0.5, n_stencil=2,
-                    block=1, rng=None):
+                    block=2, rng=None):
     """Frozen-flow layers that extrude new turbulence as they move.
 
     Each layer is an n x n ring buffer, initialized with an FFT screen with
@@ -366,17 +372,34 @@ def infinite_layers(n, dx, r0, L0, fractions, heights, wind_speed,
         rounds (each about 20 small array operations plus Python) falls as
         1 / block.
 
-        - CPU: the matrix multiplies dominate and are limited by memory
-          bandwidth, so keep block = 1 (the default).  Measured on an Apple
-          M4, n = 1024, 7 layers: 0.38 ms per line at block = 1, 0.74 at 4,
-          3.0 at 16.  At block = 1 the operators are small (12 MB in float32
-          at n = 1024), so they fit in the Ryzen 9950X3D's L3 cache.
-        - GPU: reading the operators takes microseconds, and the cost is
-          kernel launches and Python overhead per round, so a larger block
-          (e.g. 4-16) cuts that cost by about block.  Choose it from an RTX
-          5090 benchmark.  Limits: B takes (block n)^2 4 bytes (1 GB at
-          block = 16, n = 1024), and the setup eigendecomposition scales as
-          (block n)^3.
+        Fewest rounds come when block is at least the number of screen
+        pixels a layer moves per step, v / (loop_rate dx): 1.1 px at
+        9.5 m/s and 2.3 px at 20 m/s on the default 8.8 mm grid at 1 kHz.
+        Past that, the larger B costs more than the rounds it saves.
+
+        Best block size, default config (n = 1282 + block margin, 7 layers,
+        2 sources; design 4.5, benchmarks/bench_extrusion_block.py).
+        Extrusion time per step at block = 1, 2, 3, 4, 8:
+
+        - Idle GPU (RTX 5090, 2026-12-03): block = 2, the default.
+          0.37, 0.34, 0.34, 0.35, 0.41 ms at 9.5 m/s; 0.72, 0.42, 0.42,
+          0.45, 0.63 ms at 20 m/s.  Block 3 ties block 2 at both speeds;
+          recheck if layers move much faster than 20 m/s.
+        - Busy GPU (RTX 5090 shared with a MAOS job at about 90% use,
+          2026-12-01): no measurable difference for block = 1-4 (2.07-2.13
+          ms at 9.5 m/s, 2.21-2.26 ms at 20 m/s for 1 and 4); block 8 was
+          slowest (2.21 and 2.40 ms).  Contention dominates, so the idle-GPU
+          choice stands.
+        - CPU (Ryzen 9 9950X3D, 2026-12-03): block = 1 or 2.  The matrix
+          multiplies dominate and are limited by memory bandwidth: 0.74,
+          1.21, 1.59, 3.07, 9.4 ms at 9.5 m/s; 1.51, 1.35, 2.24, 4.63,
+          15.0 ms at 20 m/s.  Either is under 1% of the ~190 ms CPU
+          sampling, so the default is fine; avoid block >= 4.
+
+        Setup grows quickly with block (CPU: 0.6, 1.2, 2.1, 3.5, 35 s; GPU:
+        0.2, 0.3, 0.5, 0.9, 4.6 s), because the eigendecomposition scales as
+        (block n)^3.  B takes (block n)^2 4 bytes: 0.03 GB at block = 2,
+        0.43 GB at 8, 1 GB at block = 16 with n = 1024.
 
         The window can be up to block - 1 lines away from the wind shift, so
         the footprint needs block - 1 extra lines of margin on each side of
@@ -427,7 +450,8 @@ def extrude_layers(layers, window, t, rng):
     t : float
         simulation time, s, host side (e.g. k * dt)
     rng : Generator
-        from np.random.default_rng
+        backend generator, np.random.default_rng with np from prysm.mathops
+        (run time, so drawn on the device; see State.rng)
 
     Returns
     -------
@@ -561,14 +585,14 @@ def check_coverage(layers, los, duration=0.0):
             elif layers.extrusion is None:
                 travel = -v[axis] * duration * 1e3 / layers.dx
                 lo, hi = min(lo, lo + travel), max(hi, hi + travel)
-            if lo < margin or hi > n - 2 - margin:
+            if lo < margin - COVERAGE_TOL or hi > n - 2 - margin + COVERAGE_TOL:
                 raise ValueError(
                     f'layer {i} axis {"xy"[axis]}: footprint needs screen px '
                     f'[{lo:.1f}, {hi:.1f}], usable range is '
                     f'[{margin}, {n - 2 - margin}]')
 
 
-def layer_offsets(t, layers, out=None):
+def layer_offsets(t, layers):
     """Wind shift of each layer at time t, screen px, modulo the screen size.
 
     Parameters
@@ -577,61 +601,30 @@ def layer_offsets(t, layers, out=None):
         simulation time, s; a device scalar keeps the hot loop sync-free
     layers : Layers
         the layers
-    out : ndarray, optional
-        (n_layer, 2) float64 buffer
 
     Returns
     -------
     ndarray
-        (n_layer, 2), (x, y) shift
+        (n_layer, 2) float64, (x, y) shift
 
     """
     n = layers.screens.shape[-1]
-    out = np.multiply(layers.wind_px, -t, out=out)
-    return np.remainder(out, n, out=out)
+    return (layers.wind_px * -t) % n
 
 
-def make_sample_buffers(layers, los):
-    """Preallocate the work buffers for sample_atmosphere."""
-    n_layer, n, _ = layers.screens.shape
-    n_src, _, nx = los.x.shape
-    ny = los.y.shape[-1]
-    real = config.precision
-    index = np.int32 if n_layer * n * n < 2 ** 31 else np.int64
-    corners = (2, 2, n_src, n_layer, ny, nx)
-    return SampleBuffers(
-        offsets=np.empty((n_layer, 2), dtype=np.float64),
-        floor_x=np.empty((n_src, n_layer, nx), dtype=real),
-        floor_y=np.empty((n_src, n_layer, ny), dtype=real),
-        ix=np.empty((2, n_src, n_layer, nx), dtype=index),
-        iy=np.empty((2, n_src, n_layer, ny), dtype=index),
-        wx=np.empty((2, n_src, n_layer, nx), dtype=real),
-        wy=np.empty((2, n_src, n_layer, ny), dtype=real),
-        base=(np.arange(n_layer, dtype=index) * (n * n))[:, None],
-        idx=np.empty(corners, dtype=index),
-        vals=np.empty(corners, dtype=real),
-        opd=np.empty((n_src, ny, nx), dtype=real))
-
-
-def _neighbours(c, offset, n, floor, i, w):
-    """Lower/upper screen indices and bilinear weights along one axis."""
-    np.add(c, offset[:, None], out=w[1])  # sample position, screen px
-    np.floor(w[1], out=floor)
-    np.subtract(w[1], floor, out=w[1])    # weight of the upper neighbour
-    np.subtract(1, w[1], out=w[0])
-    np.remainder(floor, n, out=floor)
-    np.copyto(i[0], floor, casting='unsafe')
-    np.add(i[0], 1, out=i[1])
-    np.remainder(i[1], n, out=i[1])
-
-
-def sample_atmosphere(layers, los, t, buf):
+def sample_atmosphere(layers, los, t):
     """OPD of every source, summed over layers along each line of sight.
 
-    Separable bilinear interpolation: the four corner indices and weights are
-    outer sums and products of per-axis vectors, gathered in one take over
-    the flattened layer stack.  Writes only into buf (no allocation of
-    per-step arrays) and does not sync device to host.
+    Bilinear interpolation in two separable passes (design 4.6).  The sample
+    positions are separable, one vector per axis for every (source, layer),
+    so: (1) along y, gather the two screen rows under every output row and
+    blend them; (2) along x, the same on the transpose of that result, so its
+    columns are rows again; then sum over layers.  Each gather is one np.take
+    of whole rows along axis 0, indexed by a small (2, n_src, n_layer, n_out)
+    array: no per-sample index array (the single 4-corner take used until
+    2026-12-04 built one of 2 x 2 x n_src x n_layer x ny x nx), and no
+    gather indexed by several arrays, which is over 2x slower on CuPy.
+    Allocates its result; does not sync device to host.
 
     Parameters
     ----------
@@ -640,28 +633,148 @@ def sample_atmosphere(layers, los, t, buf):
     los : LineOfSight
         from los_coordinates
     t : float or ndarray
-        simulation time, s
-    buf : SampleBuffers
-        from make_sample_buffers
+        simulation time, s; a Python float or a float64 device scalar.
+        float32 loses precision on long runs (up to about 0.2 nm OPD error
+        near t = 60 s)
 
     Returns
     -------
     ndarray
-        buf.opd, (n_src, ny, nx), nm
+        (n_src, ny, nx), nm
 
     """
-    n = layers.screens.shape[-1]
-    offset = layer_offsets(t, layers, out=buf.offsets)
-    _neighbours(los.x, offset[:, 0], n, buf.floor_x, buf.ix, buf.wx)
-    _neighbours(los.y, offset[:, 1], n, buf.floor_y, buf.iy, buf.wy)
+    n_layer, n, _ = layers.screens.shape
+    n_src, ny = los.y.shape[0], los.y.shape[-1]
+    real = layers.screens.dtype
 
-    # row starts in the flattened (n_layer, n, n) stack: layer n^2 + y n
-    np.multiply(buf.iy, n, out=buf.iy)
-    np.add(buf.iy, buf.base, out=buf.iy)
+    # sample positions, screen px: line of sight plus wind shift
+    shift = layer_offsets(t, layers)                     # (n_layer, 2), float64
+    x = (los.x + shift[:, 0, None]).astype(real)         # (n_src, n_layer, nx)
+    y = (los.y + shift[:, 1, None]).astype(real)         # (n_src, n_layer, ny)
+    x0, y0 = np.floor(x), np.floor(y)
+    fx, fy = x - x0, y - y0
 
-    # (y corner, x corner, source, layer, y, x)
-    np.add(buf.iy[:, None, ..., None], buf.ix[None, :, ..., None, :], out=buf.idx)
-    np.take(layers.screens.reshape(-1), buf.idx, out=buf.vals)
-    np.multiply(buf.vals, buf.wy[:, None, ..., None], out=buf.vals)
-    np.multiply(buf.vals, buf.wx[None, :, ..., None, :], out=buf.vals)
-    return np.sum(buf.vals, axis=(0, 1, 3), out=buf.opd)
+    # pass 1, along y: rows of the (n_layer * n, n) screen stack, layer l's
+    # row r at l * n + r; lower and upper neighbour, (2, n_src, n_layer, ny)
+    iy = (np.stack([y0, y0 + 1]).astype(np.int32) % n
+          + (np.arange(n_layer, dtype=np.int32) * n)[:, None])
+    rows = np.take(layers.screens.reshape(n_layer * n, n), iy, axis=0)
+    along_y = _lerp(rows[0], rows[1], fy[..., None])    # (n_src, n_layer, ny, n)
+
+    # pass 2, along x: the same on the transpose, rows of the
+    # (n_src * n_layer * n, ny) stack, (source, layer) block b's row c at
+    # b * n + c; lower and upper neighbour, (2, n_src, n_layer, nx)
+    cols = np.swapaxes(along_y, -1, -2).reshape(n_src * n_layer * n, ny)
+    block = np.arange(n_src * n_layer, dtype=np.int32).reshape(n_src, n_layer)
+    ix = np.stack([x0, x0 + 1]).astype(np.int32) % n + block[..., None] * n
+    cols = np.take(cols, ix, axis=0)                     # (2, n_src, n_layer, nx, ny)
+
+    # blend the two neighbours and sum over layers in one contraction:
+    # (n_src, nx, ny), transposed back to (n_src, ny, nx)
+    wx = np.stack([1 - fx, fx])                          # (2, n_src, n_layer, nx)
+    opd = np.einsum('csli,cslij->sij', wx, cols)
+    return np.ascontiguousarray(np.swapaxes(opd, -1, -2))
+
+
+def _lerp(a, b, w):
+    """Linear interpolation from a (w = 0) to b (w = 1)."""
+    return a + w * (b - a)
+
+
+# ---------------------------------------------------------------- build
+
+def build_atmosphere(acfg, cfg, x, y):
+    """Turbulent layers and lines of sight (design 4).
+
+    Every source samples the same layers.  The screens share the pupil-grid
+    sampling and are sized to the footprint of every source's line of sight
+    (cone and direction included), plus the extrusion margin.  The OPD rows
+    follow the source order in the config, as source_rows assumes.
+
+    Parameters
+    ----------
+    acfg : AtmosphereConfig
+    cfg : Config
+    x, y : ndarray
+        (n, n) pupil-grid coordinates, mm
+
+    Returns
+    -------
+    Atmosphere
+
+    """
+    n_layer = len(acfg.heights)
+    if not (len(acfg.fractions) == len(acfg.wind_speed)
+            == len(acfg.wind_direction) == n_layer):
+        raise ValueError('atmosphere: heights, fractions, wind_speed and '
+                         'wind_direction need one entry per layer')
+    if acfg.provider not in ('infinite', 'fft'):
+        raise ValueError(f'atmosphere: provider {acfg.provider!r} is not '
+                         f'"infinite" or "fft"')
+
+    directions, heights = source_geometry(cfg)
+    dx = grid_spacing(x)
+    margin = acfg.block - 1 if acfg.provider == 'infinite' else 0
+    n = screen_samples(x, dx, acfg.heights, directions, heights, cfg.zenith,
+                       margin, periodic=acfg.provider == 'fft')
+
+    rng = np.random.default_rng(acfg.seed)
+    common = dict(n=n, dx=dx, r0=acfg.r0, L0=acfg.L0,
+                  fractions=acfg.fractions, heights=acfg.heights,
+                  wind_speed=acfg.wind_speed,
+                  wind_direction=acfg.wind_direction, zenith=cfg.zenith,
+                  r0_wvl=acfg.r0_wvl, rng=rng)
+    if acfg.provider == 'infinite':
+        layers = infinite_layers(**common, block=acfg.block)
+    else:
+        layers = fft_layers(**common)
+
+    los = los_coordinates(x[0], y[:, 0], layers, directions, heights)
+    check_coverage(layers, los)
+    return Atmosphere(layers=layers, los=los)
+
+
+def source_geometry(cfg):
+    """Direction (arcsec) and height above the telescope at zenith (m) of
+    each source, in config order; an LGS sits at its sodium centroid."""
+    directions, heights = [], []
+    for g in cfg.sources.values():
+        directions.append(g.direction)
+        if isinstance(g, LGSConfig):
+            altitudes, densities = sodium_profile(g.sodium_centroids,
+                                                  g.sodium_fwhms,
+                                                  g.sodium_weights)
+            heights.append(float(sodium_centroid_height(altitudes,
+                                                        densities)))
+        else:
+            heights.append(math.inf)
+    return directions, heights
+
+
+def screen_samples(x, dx, layer_heights, directions, heights, zenith, margin,
+                   periodic):
+    """Smallest screen (samples across) that holds every line of sight.
+
+    los_coordinates maps pupil coordinate x to screen pixel
+    x (1 - h/H) / dx + n // 2 + shift; the sampler reads pixels up to n - 2,
+    and infinite screens need margin more on each side (check_coverage).
+    Periodic FFT screens are rounded up to a fast FFT size.
+    """
+    secz = 1 / math.cos(math.radians(zenith))
+    x_lo, x_hi = float(x.min()), float(x.max())
+    lo = hi = 0.0
+    for (tx, ty), H in zip(directions, heights):
+        for h in layer_heights:
+            scale = 1 - h / H
+            for t in (tx, ty):
+                shift = h * secz * 1e3 * t * ARCSEC
+                lo = min(lo, x_lo * scale + shift)
+                hi = max(hi, x_hi * scale + shift)
+    need = max(2 * (margin - lo / dx), 2 * (hi / dx + 2 + margin))
+    # the footprint often needs an exact even size (1282 for a 1280 grid at
+    # zenith); the tolerance keeps rounding error from adding two samples,
+    # and check_coverage allows the same COVERAGE_TOL
+    n = 2 * math.ceil(need / 2 - COVERAGE_TOL)
+    while periodic and next_fast_len(n) != n:
+        n = 2 * math.ceil(next_fast_len(n) / 2)  # even and fast
+    return n
